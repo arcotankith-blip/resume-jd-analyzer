@@ -1,16 +1,17 @@
-"""Gemini-backed analysis engine.
+"""Gemini-backed analysis engine using the google-genai SDK.
 
-Uses Google's Generative AI SDK with JSON-mode structured output so the
-response is guaranteed to parse into AnalysisResult.
+Uses JSON-mode structured output for analysis so the response is guaranteed
+to parse into AnalysisResult, and streaming for the keyword coach feature.
 """
 
 from __future__ import annotations
 
 import json
 import os
-from typing import Any
+from typing import Any, Generator
 
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 
 from .models import AnalysisResult
 
@@ -92,16 +93,19 @@ def has_gemini_key() -> bool:
     return bool(os.environ.get("GOOGLE_API_KEY"))
 
 
+def _client() -> genai.Client:
+    api_key = os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        raise GeminiUnavailable("GOOGLE_API_KEY is not set.")
+    return genai.Client(api_key=api_key)
+
+
 def analyze_with_gemini(
     resume_text: str,
     jd_text: str,
     model: str = DEFAULT_GEMINI_MODEL,
 ) -> AnalysisResult:
     """Analyze a resume against a JD using Gemini structured output."""
-    api_key = os.environ.get("GOOGLE_API_KEY")
-    if not api_key:
-        raise GeminiUnavailable("GOOGLE_API_KEY is not set.")
-
     resume_text = resume_text[:_MAX_CHARS]
     jd_text = jd_text[:_MAX_CHARS]
 
@@ -115,18 +119,60 @@ def analyze_with_gemini(
     )
 
     try:
-        genai.configure(api_key=api_key)
-        client = genai.GenerativeModel(
-            model_name=model,
-            generation_config=genai.GenerationConfig(
+        client = _client()
+        response = client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=_SCHEMA,
             ),
         )
-        response = client.generate_content(prompt)
         data = json.loads(response.text)
         result = AnalysisResult(**data)
         result.engine = "gemini"
         return result
+    except GeminiUnavailable:
+        raise
     except Exception as exc:
         raise GeminiUnavailable(f"Gemini call failed: {exc}") from exc
+
+
+def stream_keyword_statements(
+    keyword: str,
+    jd_text: str,
+    model: str = DEFAULT_GEMINI_MODEL,
+) -> Generator[str, None, None]:
+    """Stream sample resume bullet points that incorporate *keyword*.
+
+    Yields text chunks from Gemini as they arrive so the UI can render them
+    progressively with ``st.write_stream``.
+    """
+    prompt = f"""You are an expert resume writer helping a job seeker strengthen their resume.
+
+The candidate's resume is missing the keyword or skill: "{keyword}"
+
+Job description context (for relevance):
+{jd_text[:3000]}
+
+Write exactly 4 strong, specific resume bullet points that naturally incorporate "{keyword}".
+
+Rules:
+- Start every bullet with a powerful action verb (e.g. Led, Built, Reduced, Designed)
+- Include concrete, quantifiable details (%, $, headcount, time saved, scale) where realistic
+- Each bullet must feel authentic — not generic filler
+- Format each bullet starting with "•"
+- Do not add any explanation, heading, or commentary — just the 4 bullets"""
+
+    try:
+        client = _client()
+        for chunk in client.models.generate_content_stream(
+            model=model,
+            contents=prompt,
+        ):
+            if chunk.text:
+                yield chunk.text
+    except GeminiUnavailable:
+        raise
+    except Exception as exc:
+        raise GeminiUnavailable(f"Gemini streaming failed: {exc}") from exc
