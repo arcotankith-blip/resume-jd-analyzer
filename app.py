@@ -7,13 +7,14 @@ from __future__ import annotations
 
 from dotenv import load_dotenv
 
-# Load .env before importing the engine so ANTHROPIC_API_KEY is visible to it.
+# Load .env before importing the engine so API keys are visible to it.
 load_dotenv()
 
 import streamlit as st
 
-from resume_analyzer import analyze, claude_available
+from resume_analyzer import analyze, claude_available, gemini_available
 from resume_analyzer.claude_engine import DEFAULT_MODEL
+from resume_analyzer.gemini_engine import DEFAULT_GEMINI_MODEL, GEMINI_MODELS
 from resume_analyzer.models import AnalysisResult
 from resume_analyzer.parsing import ExtractionError, extract_text_from_pdf, extract_text_from_upload
 
@@ -25,27 +26,47 @@ st.set_page_config(page_title="Resume ↔ JD Analyzer", page_icon="📄", layout
 # --------------------------------------------------------------------------- #
 # Sidebar — engine status, model choice, how-to
 # --------------------------------------------------------------------------- #
-def render_sidebar() -> tuple[bool, str]:
+def render_sidebar() -> tuple[str, str, str]:
+    """Return (engine_choice, claude_model, gemini_model)."""
     st.sidebar.header("⚙️ Engine")
-    key_present = claude_available()
 
-    if key_present:
-        st.sidebar.success("🟢 Claude analysis enabled")
-        model = st.sidebar.selectbox(
-            "Model",
+    has_claude = claude_available()
+    has_gemini = gemini_available()
+
+    # Build engine options based on what keys are available.
+    engine_options = []
+    if has_claude:
+        engine_options.append("🟢 Claude")
+    if has_gemini:
+        engine_options.append("🟣 Gemini")
+    engine_options.append("⚪ Offline NLP")
+
+    if not has_claude and not has_gemini:
+        st.sidebar.info(
+            "⚪ Running in offline mode.\n\n"
+            "Set `ANTHROPIC_API_KEY` for Claude or `GOOGLE_API_KEY` for Gemini "
+            "in your `.env` file and restart for AI-powered analysis."
+        )
+
+    engine_choice = st.sidebar.radio("Analysis engine", engine_options)
+
+    claude_model = DEFAULT_MODEL
+    gemini_model = DEFAULT_GEMINI_MODEL
+
+    if "Claude" in engine_choice:
+        claude_model = st.sidebar.selectbox(
+            "Claude model",
             CLAUDE_MODELS,
             index=CLAUDE_MODELS.index(DEFAULT_MODEL) if DEFAULT_MODEL in CLAUDE_MODELS else 0,
             help="claude-opus-4-8 is most capable; sonnet/haiku are cheaper.",
         )
-        use_claude = st.sidebar.toggle("Use Claude (uncheck for offline)", value=True)
-    else:
-        st.sidebar.info(
-            "⚪ Offline NLP engine\n\n"
-            "Set `ANTHROPIC_API_KEY` (env or a `.env` file) and restart for the "
-            "richer, Claude-powered analysis."
+    elif "Gemini" in engine_choice:
+        gemini_model = st.sidebar.selectbox(
+            "Gemini model",
+            GEMINI_MODELS,
+            index=0,
+            help="gemini-2.0-flash is fast and free-tier friendly.",
         )
-        model = DEFAULT_MODEL
-        use_claude = False
 
     st.sidebar.divider()
     st.sidebar.markdown(
@@ -56,7 +77,7 @@ def render_sidebar() -> tuple[bool, str]:
         "You'll get a match score, missing keywords, and a prioritized "
         "improvement guide you can download."
     )
-    return use_claude, model
+    return engine_choice, claude_model, gemini_model
 
 
 # --------------------------------------------------------------------------- #
@@ -90,7 +111,8 @@ def st_escape(text: str) -> str:
 
 
 def render_results(result: AnalysisResult) -> None:
-    engine_label = "Claude" if result.engine == "claude" else "Offline NLP"
+    engine_labels = {"claude": "Claude", "gemini": "Gemini", "offline": "Offline NLP"}
+    engine_label = engine_labels.get(result.engine, result.engine)
     st.caption(f"Analysis engine: **{engine_label}**")
 
     col_score, col_summary = st.columns([1, 2])
@@ -149,7 +171,7 @@ def render_results(result: AnalysisResult) -> None:
 # Main
 # --------------------------------------------------------------------------- #
 def main() -> None:
-    use_claude, model = render_sidebar()
+    engine_choice, claude_model, gemini_model = render_sidebar()
 
     st.title("📄 Resume ↔ Job Description Analyzer")
     st.write(
@@ -183,7 +205,6 @@ def main() -> None:
     analyze_clicked = st.button("🔍 Analyze", type="primary", use_container_width=True)
 
     if analyze_clicked:
-        # Resolve resume text.
         resume_text = ""
         if resume_file is not None:
             try:
@@ -191,7 +212,6 @@ def main() -> None:
             except ExtractionError as exc:
                 st.error(f"Resume: {exc}")
 
-        # Resolve JD text — pasted text takes priority, else the uploaded file.
         jd_text = (jd_pasted or "").strip()
         if not jd_text and jd_file is not None:
             try:
@@ -199,7 +219,6 @@ def main() -> None:
             except ExtractionError as exc:
                 st.error(f"Job description: {exc}")
 
-        # Validate.
         if not resume_text:
             st.warning("Please upload a resume PDF with selectable text.")
         elif not jd_text:
@@ -207,7 +226,12 @@ def main() -> None:
         else:
             with st.spinner("Analyzing…"):
                 result = analyze(
-                    resume_text, jd_text, prefer_claude=use_claude, model=model
+                    resume_text,
+                    jd_text,
+                    prefer_claude="Claude" in engine_choice,
+                    prefer_gemini="Gemini" in engine_choice,
+                    model=claude_model,
+                    gemini_model=gemini_model,
                 )
             st.session_state["result"] = result
 
