@@ -1,17 +1,17 @@
-"""Gemini-backed analysis engine using the google-genai SDK.
+"""Gemini-backed analysis engine — calls the Generative Language REST API directly.
 
-Uses JSON-mode structured output for analysis so the response is guaranteed
-to parse into AnalysisResult, and streaming for the keyword coach feature.
+Uses requests instead of the google-genai SDK so the API key is passed
+as a URL query parameter (?key=...), which works for all key formats
+including the newer AQ. prefix keys from Google AI Studio.
 """
 
 from __future__ import annotations
 
 import json
 import os
-from typing import Any, Generator
+from typing import Any
 
-from google import genai
-from google.genai import types
+import requests
 
 from .models import AnalysisResult
 
@@ -23,7 +23,9 @@ GEMINI_MODELS = [
     "gemini-1.5-flash",
 ]
 
+_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 _MAX_CHARS = 60_000
+_TIMEOUT = 90
 
 _SYSTEM_PROMPT = """\
 You are an expert technical recruiter and ATS (applicant-tracking system) analyst.
@@ -93,11 +95,39 @@ def has_gemini_key() -> bool:
     return bool(os.environ.get("GOOGLE_API_KEY"))
 
 
-def _client() -> genai.Client:
-    api_key = os.environ.get("GOOGLE_API_KEY")
-    if not api_key:
-        raise GeminiUnavailable("GOOGLE_API_KEY is not set.")
-    return genai.Client(api_key=api_key)
+def _post(api_key: str, model: str, payload: dict) -> dict:
+    """POST to the Gemini REST endpoint, trying multiple auth methods."""
+    url = f"{_BASE_URL}/{model}:generateContent"
+
+    attempts = [
+        # Method 1: standard API key as query param (AIza keys)
+        dict(params={"key": api_key}),
+        # Method 2: x-goog-api-key header (google-genai SDK style)
+        dict(headers={"x-goog-api-key": api_key, "Content-Type": "application/json"}),
+        # Method 3: Bearer token (AQ. style OAuth-like keys)
+        dict(headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}),
+    ]
+
+    last_msg = ""
+    for kwargs in attempts:
+        resp = requests.post(url, json=payload, timeout=_TIMEOUT, **kwargs)
+        if resp.ok:
+            return resp.json()
+        try:
+            last_msg = resp.json().get("error", {}).get("message", resp.text)
+        except Exception:
+            last_msg = resp.text
+
+    raise GeminiUnavailable(f"Gemini API error {resp.status_code}: {last_msg}")
+
+
+def _extract_text(response: dict) -> str:
+    try:
+        return response["candidates"][0]["content"]["parts"][0]["text"]
+    except (KeyError, IndexError) as exc:
+        raise GeminiUnavailable(
+            f"Unexpected Gemini response shape: {response}"
+        ) from exc
 
 
 def analyze_with_gemini(
@@ -105,7 +135,11 @@ def analyze_with_gemini(
     jd_text: str,
     model: str = DEFAULT_GEMINI_MODEL,
 ) -> AnalysisResult:
-    """Analyze a resume against a JD using Gemini structured output."""
+    """Analyze a resume against a JD using Gemini structured JSON output."""
+    api_key = os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        raise GeminiUnavailable("GOOGLE_API_KEY is not set.")
+
     resume_text = resume_text[:_MAX_CHARS]
     jd_text = jd_text[:_MAX_CHARS]
 
@@ -118,17 +152,17 @@ def analyze_with_gemini(
         "Priority values must be exactly 'High', 'Medium', or 'Low'."
     )
 
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": _SCHEMA,
+        },
+    }
+
     try:
-        client = _client()
-        response = client.models.generate_content(
-            model=model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=_SCHEMA,
-            ),
-        )
-        data = json.loads(response.text)
+        response = _post(api_key, model, payload)
+        data = json.loads(_extract_text(response))
         result = AnalysisResult(**data)
         result.engine = "gemini"
         return result
@@ -138,16 +172,16 @@ def analyze_with_gemini(
         raise GeminiUnavailable(f"Gemini call failed: {exc}") from exc
 
 
-def stream_keyword_statements(
+def get_keyword_statements(
     keyword: str,
     jd_text: str,
     model: str = DEFAULT_GEMINI_MODEL,
-) -> Generator[str, None, None]:
-    """Stream sample resume bullet points that incorporate *keyword*.
+) -> str:
+    """Return sample resume bullet points that incorporate *keyword*."""
+    api_key = os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        raise GeminiUnavailable("GOOGLE_API_KEY is not set.")
 
-    Yields text chunks from Gemini as they arrive so the UI can render them
-    progressively with ``st.write_stream``.
-    """
     prompt = f"""You are an expert resume writer helping a job seeker strengthen their resume.
 
 The candidate's resume is missing the keyword or skill: "{keyword}"
@@ -164,15 +198,15 @@ Rules:
 - Format each bullet starting with "•"
 - Do not add any explanation, heading, or commentary — just the 4 bullets"""
 
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.8},
+    }
+
     try:
-        client = _client()
-        for chunk in client.models.generate_content_stream(
-            model=model,
-            contents=prompt,
-        ):
-            if chunk.text:
-                yield chunk.text
+        response = _post(api_key, model, payload)
+        return _extract_text(response)
     except GeminiUnavailable:
         raise
     except Exception as exc:
-        raise GeminiUnavailable(f"Gemini streaming failed: {exc}") from exc
+        raise GeminiUnavailable(f"Gemini call failed: {exc}") from exc
