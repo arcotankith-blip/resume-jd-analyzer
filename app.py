@@ -14,7 +14,7 @@ import streamlit as st
 
 from resume_analyzer import analyze, claude_available, gemini_available
 from resume_analyzer.claude_engine import DEFAULT_MODEL
-from resume_analyzer.gemini_engine import DEFAULT_GEMINI_MODEL, GEMINI_MODELS
+from resume_analyzer.gemini_engine import DEFAULT_GEMINI_MODEL, GEMINI_MODELS, GeminiUnavailable, get_keyword_statements
 from resume_analyzer.models import AnalysisResult
 from resume_analyzer.parsing import ExtractionError, extract_text_from_pdf, extract_text_from_upload
 
@@ -115,6 +115,15 @@ def render_results(result: AnalysisResult) -> None:
     engine_label = engine_labels.get(result.engine, result.engine)
     st.caption(f"Analysis engine: **{engine_label}**")
 
+    # Warn if the user picked an AI engine but it fell back to offline.
+    chosen = st.session_state.get("_engine_choice", "")
+    if result.engine == "offline" and ("Gemini" in chosen or "Claude" in chosen):
+        st.warning(
+            f"⚠️ {chosen.split()[-1]} encountered an error and the analysis fell back to "
+            "Offline NLP. Check that your API key is valid and the Generative Language API "
+            "is enabled in Google Cloud Console."
+        )
+
     col_score, col_summary = st.columns([1, 2])
     with col_score:
         color = _score_color(result.match_score)
@@ -139,6 +148,54 @@ def render_results(result: AnalysisResult) -> None:
     with col_miss:
         st.markdown("#### ❌ Missing keywords")
         st.markdown(_chips(result.missing_keywords, "#cf222e"), unsafe_allow_html=True)
+
+    # ------------------------------------------------------------------ #
+    # Keyword Coach — interactive Gemini-powered bullet point generator
+    # ------------------------------------------------------------------ #
+    if result.missing_keywords:
+        st.divider()
+        st.subheader("💡 Keyword coach")
+
+        if not gemini_available():
+            st.info(
+                "Set `GOOGLE_API_KEY` in your `.env` file and restart to enable "
+                "AI-generated sample resume statements."
+            )
+        else:
+            st.caption(
+                "Select a missing keyword and Gemini will write sample resume "
+                "bullet points showing how to use it naturally."
+            )
+            col_kw, col_btn = st.columns([3, 1])
+            with col_kw:
+                selected_kw = st.selectbox(
+                    "keyword",
+                    result.missing_keywords,
+                    key="_kw_selector",
+                    label_visibility="collapsed",
+                )
+            with col_btn:
+                generate = st.button(
+                    "✨ Generate", type="primary", use_container_width=True, key="_kw_gen"
+                )
+
+            # Clear cached output when the user picks a different keyword.
+            if st.session_state.get("_kw_last") != selected_kw:
+                st.session_state.pop("_kw_output", None)
+                st.session_state["_kw_last"] = selected_kw
+
+            if generate:
+                jd_text_ctx = st.session_state.get("_jd_text", "")
+                gemini_mdl = st.session_state.get("_gemini_model", DEFAULT_GEMINI_MODEL)
+                try:
+                    with st.spinner(f"Generating sample statements for '{selected_kw}'…"):
+                        output = get_keyword_statements(selected_kw, jd_text_ctx, model=gemini_mdl)
+                    st.session_state["_kw_output"] = output
+                    st.markdown(output)
+                except GeminiUnavailable as exc:
+                    st.error(f"Gemini error: {exc}")
+            elif "_kw_output" in st.session_state:
+                st.markdown(st.session_state["_kw_output"])
 
     st.divider()
 
@@ -234,6 +291,12 @@ def main() -> None:
                     gemini_model=gemini_model,
                 )
             st.session_state["result"] = result
+            st.session_state["_jd_text"] = jd_text
+            st.session_state["_gemini_model"] = gemini_model
+            st.session_state["_engine_choice"] = engine_choice
+            # Clear any previous keyword coach output when a new analysis runs.
+            st.session_state.pop("_kw_output", None)
+            st.session_state.pop("_kw_last", None)
 
     if "result" in st.session_state:
         st.divider()
